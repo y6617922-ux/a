@@ -1156,6 +1156,32 @@
           </div>
         </div>
 
+        <!-- Analytics Dropdown -->
+        <div class="nav-dropdown">
+          <a class="nav-item-link {% active_if 'analytics_dashboard' 'analytics_revenue' 'analytics_attendance' 'analytics_students' 'analytics_operational' %}" href="#" title="Analytiques & Rapports">
+            <i class="bi bi-bar-chart-line-fill"></i>
+            <span class="nav-label-text">Analytiques</span>
+            <i class="bi bi-chevron-down" style="font-size: 0.9em;"></i>
+          </a>
+          <div class="nav-dropdown-menu" style="min-width: 220px;">
+            <a class="nav-dropdown-item {% active_if 'analytics_dashboard' %}" href="{% url 'core:analytics_dashboard' %}">
+              <i class="bi bi-speedometer2" style="color: var(--primary);"></i> Cockpit Directeur
+            </a>
+            <a class="nav-dropdown-item {% active_if 'analytics_revenue' %}" href="{% url 'core:analytics_revenue' %}">
+              <i class="bi bi-cash-stack" style="color: var(--success);"></i> Analyse de Revenus
+            </a>
+            <a class="nav-dropdown-item {% active_if 'analytics_attendance' %}" href="{% url 'core:analytics_attendance' %}">
+              <i class="bi bi-person-x-fill" style="color: var(--danger);"></i> Suivi des Absences
+            </a>
+            <a class="nav-dropdown-item {% active_if 'analytics_students' %}" href="{% url 'core:analytics_students' %}">
+              <i class="bi bi-person-bounding-box" style="color: var(--info);"></i> Rétention & Départs
+            </a>
+            <a class="nav-dropdown-item {% active_if 'analytics_operational' %}" href="{% url 'core:analytics_operational' %}">
+              <i class="bi bi-activity" style="color: var(--warning);"></i> Santé Opérationnelle
+            </a>
+          </div>
+        </div>
+
       </nav>
 
       <!-- Right cluster: search + clock + admin -->
@@ -1233,6 +1259,23 @@
       <a class="mobile-nav-link {% active_if 'whatsapp_absence_notifications' %}"
         href="{% url 'core:whatsapp_absence_notifications' %}">
         <i class="bi bi-whatsapp"></i> Absences
+      </a>
+
+      <div class="mobile-nav-section-label" style="margin-top:8px;">Analytiques</div>
+      <a class="mobile-nav-link {% active_if 'analytics_dashboard' %}" href="{% url 'core:analytics_dashboard' %}">
+        <i class="bi bi-speedometer2"></i> Cockpit Directeur
+      </a>
+      <a class="mobile-nav-link {% active_if 'analytics_revenue' %}" href="{% url 'core:analytics_revenue' %}">
+        <i class="bi bi-cash-stack"></i> Analyse de Revenus
+      </a>
+      <a class="mobile-nav-link {% active_if 'analytics_attendance' %}" href="{% url 'core:analytics_attendance' %}">
+        <i class="bi bi-person-x-fill"></i> Absences
+      </a>
+      <a class="mobile-nav-link {% active_if 'analytics_students' %}" href="{% url 'core:analytics_students' %}">
+        <i class="bi bi-person-bounding-box"></i> Rétention & Départs
+      </a>
+      <a class="mobile-nav-link {% active_if 'analytics_operational' %}" href="{% url 'core:analytics_operational' %}">
+        <i class="bi bi-activity"></i> Santé Opérationnelle
       </a>
 
       <div class="mobile-nav-section-label" style="margin-top:8px;">Système</div>

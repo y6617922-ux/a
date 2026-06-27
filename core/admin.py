@@ -11,9 +11,125 @@ from import_export.widgets import ForeignKeyWidget
 
 from unfold.admin import ModelAdmin, TabularInline
 from unfold.contrib.import_export.forms import ExportForm, ImportForm
+from unfold.sites import UnfoldAdminSite
 
-from .models import Room, Teacher, CourseGroup, Student, Enrollment, Payment, Attendance, Session, CourseGroupSchedule, Level, WhatsAppSendLog
+from .models import Room, Teacher, CourseGroup, Student, Enrollment, Payment, Attendance, Session, CourseGroupSchedule, Level, WhatsAppSendLog, Holiday, TeacherLeave, TeacherAvailability, MakeupSession
 from django.core.exceptions import ValidationError
+
+
+# ===========================================================================
+# CUSTOM ADMIN SITE — must be defined and swapped BEFORE @admin.register()
+# ===========================================================================
+
+class TonarozAdminSite(UnfoldAdminSite):
+    """Custom AdminSite that injects the analytics dashboard pages into
+    the /admin/ URL namespace so they live inside Django Admin's chrome."""
+
+    site_header = "🎓 École de Soutien - Gestion"
+    site_title  = "Admin École"
+    index_title = "Tableau de Bord"
+
+    def get_urls(self):
+        analytics_urls = [
+            path(
+                'analytics/dashboard/',
+                self.admin_view(self._analytics_dashboard),
+                name='analytics_dashboard',
+            ),
+            path(
+                'analytics/revenue/',
+                self.admin_view(self._analytics_revenue),
+                name='analytics_revenue',
+            ),
+            path(
+                'analytics/attendance/',
+                self.admin_view(self._analytics_attendance),
+                name='analytics_attendance',
+            ),
+            path(
+                'analytics/students/',
+                self.admin_view(self._analytics_students),
+                name='analytics_students',
+            ),
+            path(
+                'analytics/operational/',
+                self.admin_view(self._analytics_operational),
+                name='analytics_operational',
+            ),
+        ]
+        return analytics_urls + super().get_urls()
+
+    def _analytics_dashboard(self, request):
+        from core.analytics import director_dashboard
+        context = {**self.each_context(request), **director_dashboard()}
+        return render(request, 'admin/analytics_dashboard.html', context)
+
+    def _analytics_revenue(self, request):
+        from core.analytics import RevenueAnalytics
+        months = int(request.GET.get('months', 12))
+        context = {
+            **self.each_context(request),
+            'monthly_series': RevenueAnalytics.monthly_series(months),
+            'ytd': RevenueAnalytics.ytd_summary(),
+            'by_group': RevenueAnalytics.revenue_by_course_group(),
+            'methods': RevenueAnalytics.payment_method_breakdown(),
+            'current_month': RevenueAnalytics.current_month_summary(),
+            'months': months,
+        }
+        return render(request, 'admin/analytics_revenue.html', context)
+
+    def _analytics_attendance(self, request):
+        from core.analytics import AttendanceAnalytics
+        from datetime import datetime, date
+        today = date.today()
+        start_str = request.GET.get('start_date', today.replace(day=1).isoformat())
+        end_str   = request.GET.get('end_date',   today.isoformat())
+        try:
+            start = datetime.strptime(start_str, '%Y-%m-%d').date()
+        except ValueError:
+            start = today.replace(day=1)
+        try:
+            end = datetime.strptime(end_str, '%Y-%m-%d').date()
+        except ValueError:
+            end = today
+        context = {
+            **self.each_context(request),
+            'students': AttendanceAnalytics.student_absence_summary(start, end),
+            'weekly':   AttendanceAnalytics.weekly_trend(),
+            'groups':   AttendanceAnalytics.group_attendance_matrix(start.replace(day=1)),
+            'heatmap':  AttendanceAnalytics.daily_absence_heatmap(start.replace(day=1)),
+            'start_date': start_str,
+            'end_date':   end_str,
+        }
+        return render(request, 'admin/analytics_attendance.html', context)
+
+    def _analytics_students(self, request):
+        from core.analytics import StudentAnalytics
+        context = {
+            **self.each_context(request),
+            'enrollment_trend': StudentAnalytics.enrollment_trend(),
+            'churn':            StudentAnalytics.churn_signals(),
+            'ltv':              StudentAnalytics.lifetime_value(),
+            'multi_group':      StudentAnalytics.multi_group_students(),
+        }
+        return render(request, 'admin/analytics_students.html', context)
+
+    def _analytics_operational(self, request):
+        from core.analytics import OperationalAnalytics
+        context = {
+            **self.each_context(request),
+            'completion':    OperationalAnalytics.session_completion_rate(months=6),
+            'cancellations': OperationalAnalytics.cancellation_reasons_by_group(),
+            'uncompleted':   OperationalAnalytics.uncompleted_sessions(),
+            'health':        OperationalAnalytics.scheduling_health(),
+        }
+        return render(request, 'admin/analytics_operational.html', context)
+
+
+# Swap admin.site BEFORE any @admin.register() call
+_tonaroz_site = TonarozAdminSite(name='admin')
+admin.site = _tonaroz_site
+admin.sites.site = _tonaroz_site
 
 
 # ==================== RESOURCES (Import/Export) ====================
@@ -467,14 +583,8 @@ class SessionAdmin(ModelAdmin):
             return
 
 
-# ==================== CUSTOMISATION DU SITE ADMIN ====================
-
-admin.site.site_header = "🎓 École de Soutien - Gestion"
-admin.site.site_title = "Admin École"
-admin.site.index_title = "Tableau de Bord"
-
-
 # ==================== WHATSAPP SEND LOG ====================
+
 
 @admin.register(WhatsAppSendLog)
 class WhatsAppSendLogAdmin(ModelAdmin):
@@ -496,3 +606,34 @@ class WhatsAppSendLogAdmin(ModelAdmin):
 
     def has_change_permission(self, request, obj=None):
         return False
+
+
+# ==================== ADDITIONAL REGISTRATIONS ====================
+
+@admin.register(Holiday)
+class HolidayAdmin(ModelAdmin):
+    list_display = ('name', 'date', 'affects_all')
+    list_filter = ('affects_all', 'date')
+    search_fields = ('name', 'notes')
+    filter_horizontal = ('affected_groups',)
+
+
+@admin.register(TeacherLeave)
+class TeacherLeaveAdmin(ModelAdmin):
+    list_display = ('teacher', 'start_date', 'end_date', 'leave_type')
+    list_filter = ('leave_type', 'start_date', 'end_date')
+    search_fields = ('teacher__name', 'notes')
+
+
+@admin.register(TeacherAvailability)
+class TeacherAvailabilityAdmin(ModelAdmin):
+    list_display = ('teacher', 'day', 'start_time', 'end_time', 'is_available')
+    list_filter = ('day', 'is_available')
+    search_fields = ('teacher__name',)
+
+
+@admin.register(MakeupSession)
+class MakeupSessionAdmin(ModelAdmin):
+    list_display = ('id', 'original_session', 'makeup_session')
+    search_fields = ('original_session__group__name', 'notes')
+    filter_horizontal = ('students',)

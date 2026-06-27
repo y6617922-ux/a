@@ -41,6 +41,27 @@
 
           <div class="mb-4">{{ form.notes.label_tag }}{{ form.notes }}</div>
 
+          <!-- Teacher availability warning badge (non-blocking soft warning) -->
+          {% if form_warnings %}
+          <div class="alert alert-warning d-flex align-items-start gap-2 mb-3" role="alert"
+               style="background:#fffbea;border:1px solid #f59e0b;border-left:4px solid #f59e0b;border-radius:8px;">
+            <div style="flex-shrink:0;margin-top:2px;">
+              <span style="font-size:1.25rem;">⚠️</span>
+            </div>
+            <div>
+              <strong style="color:#92400e;">Avertissement de disponibilité</strong>
+              <ul class="mb-0 mt-1 ps-3" style="color:#78350f;font-size:13.5px;">
+                {% for warning in form_warnings %}
+                <li>{{ warning }}</li>
+                {% endfor %}
+              </ul>
+              <p class="mb-0 mt-1" style="font-size:12px;color:#a16207;">
+                <em>Vous pouvez tout de même enregistrer, mais vérifiez la disponibilité du professeur.</em>
+              </p>
+            </div>
+          </div>
+          {% endif %}
+
           <!-- Conflict alert -->
           <div id="conflictAlertContainer" class="mb-3 d-none">
             <div class="alert alert-warning d-flex align-items-start gap-2" style="font-size:13.5px;">

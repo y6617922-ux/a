@@ -161,6 +161,37 @@ UNFOLD = {
                         "link": reverse_lazy("admin:core_level_changelist"),
                     }
                 ],
+            },
+            {
+                "title": "Analytiques & Rapports",
+                "separator": True,
+                "items": [
+                    {
+                        "title": "Cockpit Directeur",
+                        "icon": "dashboard",
+                        "link": reverse_lazy("admin:analytics_dashboard"),
+                    },
+                    {
+                        "title": "Analyse de Revenus",
+                        "icon": "payments",
+                        "link": reverse_lazy("admin:analytics_revenue"),
+                    },
+                    {
+                        "title": "Suivi des Absences",
+                        "icon": "fact_check",
+                        "link": reverse_lazy("admin:analytics_attendance"),
+                    },
+                    {
+                        "title": "Rétention & Départs",
+                        "icon": "trending_down",
+                        "link": reverse_lazy("admin:analytics_students"),
+                    },
+                    {
+                        "title": "Santé Opérationnelle",
+                        "icon": "analytics",
+                        "link": reverse_lazy("admin:analytics_operational"),
+                    },
+                ],
             }
         ],
     },

@@ -587,7 +587,11 @@ def session_create(request):
     else:
         form = SessionForm()
 
-    return render(request, 'core/session_form.html', {'form': form, 'action': 'Créer'})
+    return render(request, 'core/session_form.html', {
+        'form': form,
+        'action': 'Créer',
+        'form_warnings': getattr(form, 'warnings', []),
+    })
 
 
 @require_http_methods(['GET', 'POST'])
@@ -609,7 +613,12 @@ def session_edit(request, session_id):
     else:
         form = SessionForm(instance=session)
 
-    return render(request, 'core/session_form.html', {'form': form, 'action': 'Modifier', 'session': session})
+    return render(request, 'core/session_form.html', {
+        'form': form,
+        'action': 'Modifier',
+        'session': session,
+        'form_warnings': getattr(form, 'warnings', []),
+    })
 
 
 @require_http_methods(['POST'])
@@ -664,7 +673,10 @@ def session_attendance(request, session_id):
                 student=student,
                 course_group=session.group,
                 date=session.date,
-                defaults={'is_present': is_present}
+                defaults={
+                    'is_present': is_present,
+                    'session': session,
+                }
             )
 
     # mark session as DONE if attendance saved
@@ -1029,6 +1041,7 @@ def print_students_list(request):
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Table, TableStyle, Spacer, PageBreak
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import inch
+    from io import BytesIO
     
     # Get filtered students
     students_qs = Student.objects.filter(is_active=True).prefetch_related(
@@ -2731,3 +2744,504 @@ def session_reset_to_default_ajax(request, session_id):
         return JsonResponse({'success': False, 'error': error_msg}, status=400)
     except Exception as e:
         return JsonResponse({'success': False, 'error': str(e)}, status=500)
+
+
+def sessions_monthly(request):
+    """Vue du calendrier mensuel des séances"""
+    from datetime import date
+    import calendar
+    import datetime
+    from django.db.models import Q
+    from .models import CourseGroup, Teacher, Room, Session
+
+    today = date.today()
+    try:
+        year = int(request.GET.get('year', today.year))
+        month = int(request.GET.get('month', today.month))
+    except ValueError:
+        year = today.year
+        month = today.month
+
+    if month < 1 or month > 12:
+        month = today.month
+
+    start_date = datetime.date(year, month, 1)
+    _, last_day = calendar.monthrange(year, month)
+    end_date = datetime.date(year, month, last_day)
+
+    sessions_qs = Session.objects.filter(date__range=[start_date, end_date]).select_related(
+        'group', 'group__teacher', 'room', 'substitute_teacher'
+    )
+
+    group_id = request.GET.get('group_id')
+    teacher_id = request.GET.get('teacher_id')
+    room_id = request.GET.get('room_id')
+
+    if group_id:
+        sessions_qs = sessions_qs.filter(group_id=group_id)
+    if teacher_id:
+        sessions_qs = sessions_qs.filter(Q(group__teacher_id=teacher_id) | Q(substitute_teacher_id=teacher_id))
+    if room_id:
+        sessions_qs = sessions_qs.filter(room_id=room_id)
+
+    sessions_qs = sessions_qs.order_by('date', 'start_time')
+    sessions = list(sessions_qs)
+
+    cal = calendar.Calendar(firstweekday=0)
+    weeks_data = []
+    for week in cal.monthdatescalendar(year, month):
+        week_data = []
+        for d in week:
+            day_sessions = [s for s in sessions if s.date == d]
+            week_data.append({
+                'date': d,
+                'is_current_month': d.month == month,
+                'is_today': d == today,
+                'sessions': day_sessions,
+            })
+        weeks_data.append(week_data)
+
+    prev_month_date = start_date - datetime.timedelta(days=1)
+    next_month_date = end_date + datetime.timedelta(days=1)
+
+    groups = CourseGroup.objects.filter(is_active=True).order_by('name')
+    teachers = Teacher.objects.filter(is_active=True).order_by('name')
+    rooms = Room.objects.filter(is_active=True).order_by('name')
+
+    context = {
+        'weeks': weeks_data,
+        'year': year,
+        'month': month,
+        'month_name_fr': ['Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin', 'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'][month - 1],
+        'prev_year': prev_month_date.year,
+        'prev_month': prev_month_date.month,
+        'next_year': next_month_date.year,
+        'next_month': next_month_date.month,
+        'groups': groups,
+        'teachers': teachers,
+        'rooms': rooms,
+        'selected_group_id': int(group_id) if group_id else None,
+        'selected_teacher_id': int(teacher_id) if teacher_id else None,
+        'selected_room_id': int(room_id) if room_id else None,
+    }
+    return render(request, 'core/sessions_monthly.html', context)
+
+
+def create_makeup_session(request):
+    """Planifier une séance de rattrapage liée à une séance annulée"""
+    from django.db import transaction
+    from django.contrib import messages
+    from .models import Session, Room, Teacher, MakeupSession
+
+    original_session_id = request.GET.get('original_session_id') or request.POST.get('original_session_id')
+    orig = get_object_or_404(Session, pk=original_session_id)
+
+    students = orig.group.students.filter(is_active=True)
+    rooms = Room.objects.filter(is_active=True)
+    teachers = Teacher.objects.filter(is_active=True)
+
+    if request.method == 'POST':
+        date_str = request.POST.get('date')
+        start_time_str = request.POST.get('start_time')
+        end_time_str = request.POST.get('end_time')
+        room_id = request.POST.get('room')
+        substitute_teacher_id = request.POST.get('substitute_teacher')
+        notes = request.POST.get('notes', '')
+        student_ids = request.POST.getlist('students')
+
+        try:
+            with transaction.atomic():
+                makeup_sess = Session(
+                    group=orig.group,
+                    date=date_str,
+                    start_time=start_time_str,
+                    end_time=end_time_str,
+                    room_id=room_id,
+                    substitute_teacher_id=substitute_teacher_id or None,
+                    status='PLANNED',
+                    notes=f"Rattrapage de la séance du {orig.date.strftime('%d/%m/%Y')} : {notes}",
+                    is_manually_edited=True
+                )
+                makeup_sess.full_clean()
+                makeup_sess.save()
+
+                ms = MakeupSession.objects.create(
+                    original_session=orig,
+                    makeup_session=makeup_sess,
+                    notes=notes
+                )
+                if student_ids:
+                    ms.students.set(student_ids)
+
+            messages.success(request, "La séance de rattrapage a été planifiée avec succès.")
+            return redirect('core:sessions_monthly')
+        except Exception as e:
+            messages.error(request, f"Erreur lors de la planification : {str(e)}")
+
+    context = {
+        'original_session': orig,
+        'students': students,
+        'rooms': rooms,
+        'teachers': teachers,
+    }
+    return render(request, 'core/makeup_session_form.html', context)
+
+
+def attendance_report(request):
+    """Rapport d'absence agrégé par élève et groupe"""
+    from datetime import date
+    import datetime
+    from django.db.models import Count, Q
+    from .models import Attendance
+
+    start_date_str = request.GET.get('start_date')
+    end_date_str = request.GET.get('end_date')
+
+    today = date.today()
+    default_start = today.replace(day=1)
+    default_end = today
+
+    try:
+        start_date = datetime.datetime.strptime(start_date_str, '%Y-%m-%d').date() if start_date_str else default_start
+        end_date = datetime.datetime.strptime(end_date_str, '%Y-%m-%d').date() if end_date_str else default_end
+    except ValueError:
+        start_date = default_start
+        end_date = default_end
+
+    attendance_qs = Attendance.objects.filter(date__range=[start_date, end_date])
+
+    report_data = (
+        attendance_qs.values('student_id', 'student__name', 'course_group_id', 'course_group__name')
+        .annotate(
+            total_sessions=Count('id'),
+            absences=Count('id', filter=Q(is_present=False)),
+            presences=Count('id', filter=Q(is_present=True))
+        )
+        .order_by('-absences', 'student__name')
+    )
+
+    results = []
+    for item in report_data:
+        total = item['total_sessions']
+        absences = item['absences']
+        absence_percentage = (absences / total * 100) if total > 0 else 0.0
+        results.append({
+            'student_id': item['student_id'],
+            'student_name': item['student__name'],
+            'course_group_id': item['course_group_id'],
+            'course_group_name': item['course_group__name'],
+            'total_sessions': total,
+            'absences': absences,
+            'presences': item['presences'],
+            'absence_percentage': round(absence_percentage, 1),
+        })
+
+    # Only show combinations with > 0 absences
+    results = [r for r in results if r['absences'] > 0]
+
+    context = {
+        'results': results,
+        'start_date': start_date.strftime('%Y-%m-%d'),
+        'end_date': end_date.strftime('%Y-%m-%d'),
+    }
+    return render(request, 'core/attendance_report.html', context)
+
+
+# ==============================================================================
+# ATTENDANCE ANALYTICS & AT-RISK DASHBOARD
+# ==============================================================================
+
+def attendance_analytics(request):
+    """
+    Aggregated absence analytics dashboard.
+
+    Filters:
+        start_date  – ISO date string (default: first day of current month)
+        end_date    – ISO date string (default: today)
+        group_id    – optional CourseGroup PK filter
+        student_q   – optional student name substring filter
+
+    Per-student metrics:
+        total_sessions  – total Attendance records in range
+        absences        – records where is_present=False
+        absence_rate    – absences / total * 100  (%)
+        is_at_risk      – absence_rate > 20 %
+
+    At-risk students receive a WhatsApp parent follow-up action button.
+    """
+    from datetime import date as date_type
+    import datetime as dt_mod
+    from django.db.models import Count, Q, FloatField, ExpressionWrapper, F
+
+    AT_RISK_THRESHOLD = 20.0   # percent
+
+    # ── Date range ──────────────────────────────────────────────────────────
+    today = date_type.today()
+    default_start = today.replace(day=1)
+    default_end = today
+
+    start_date_str = request.GET.get('start_date', '')
+    end_date_str   = request.GET.get('end_date', '')
+    group_id_str   = request.GET.get('group_id', '')
+    student_q      = request.GET.get('student_q', '').strip()
+
+    try:
+        start_date = dt_mod.datetime.strptime(start_date_str, '%Y-%m-%d').date() if start_date_str else default_start
+    except ValueError:
+        start_date = default_start
+
+    try:
+        end_date = dt_mod.datetime.strptime(end_date_str, '%Y-%m-%d').date() if end_date_str else default_end
+    except ValueError:
+        end_date = default_end
+
+    # Clamp end_date >= start_date
+    if end_date < start_date:
+        end_date = start_date
+
+    # ── Base queryset ────────────────────────────────────────────────────────
+    from .models import Attendance, CourseGroup as CG
+
+    qs = Attendance.objects.filter(date__range=[start_date, end_date])
+
+    if group_id_str:
+        try:
+            qs = qs.filter(course_group_id=int(group_id_str))
+        except ValueError:
+            pass
+
+    if student_q:
+        qs = qs.filter(student__name__icontains=student_q)
+
+    # ── ORM aggregation grouped by student ──────────────────────────────────
+    # We aggregate at the student level (across all groups in range)
+    raw = (
+        qs
+        .values('student_id', 'student__name', 'student__parent_contact', 'student__parent_name')
+        .annotate(
+            total_sessions=Count('id'),
+            absences=Count('id', filter=Q(is_present=False)),
+        )
+        .order_by('-absences', 'student__name')
+    )
+
+    # ── Build result rows ────────────────────────────────────────────────────
+    results = []
+    total_at_risk = 0
+    global_total = 0
+    global_absences = 0
+
+    for item in raw:
+        total = item['total_sessions']
+        absences = item['absences']
+        absence_rate = round((absences / total * 100) if total > 0 else 0.0, 1)
+        is_at_risk = absence_rate > AT_RISK_THRESHOLD
+
+        global_total += total
+        global_absences += absences
+        if is_at_risk:
+            total_at_risk += 1
+
+        # Build WhatsApp parent follow-up link
+        parent_phone = item['student__parent_contact'] or ''
+        parent_name  = item['student__parent_name'] or 'Parent'
+        student_name = item['student__name']
+
+        wa_link = ''
+        if parent_phone:
+            followup_msg = (
+                f"Bonjour {parent_name},\n\n"
+                f"Nous souhaitons vous informer que {student_name} présente un taux d'absence "
+                f"de {absence_rate}% sur la période du "
+                f"{start_date.strftime('%d/%m/%Y')} au {end_date.strftime('%d/%m/%Y')}.\n\n"
+                f"Merci de nous contacter afin d'en discuter.\n\n"
+                f"Cordialement,\nL'équipe pédagogique"
+            )
+            wa_link = WhatsAppUtils.generate_chat_link(parent_phone, followup_msg)
+
+        results.append({
+            'student_id':      item['student_id'],
+            'student_name':    student_name,
+            'parent_phone':    parent_phone,
+            'parent_name':     parent_name,
+            'total_sessions':  total,
+            'absences':        absences,
+            'presences':       total - absences,
+            'absence_rate':    absence_rate,
+            'is_at_risk':      is_at_risk,
+            'wa_link':         wa_link,
+        })
+
+    # Sort: at-risk first, then by descending absence rate
+    results.sort(key=lambda r: (not r['is_at_risk'], -r['absence_rate']))
+
+    global_rate = round((global_absences / global_total * 100) if global_total > 0 else 0.0, 1)
+
+    # ── Filter controls data ─────────────────────────────────────────────────
+    groups = CG.objects.filter(is_active=True).order_by('name')
+
+    context = {
+        'results':         results,
+        'total_students':  len(results),
+        'total_at_risk':   total_at_risk,
+        'global_rate':     global_rate,
+        'at_risk_threshold': AT_RISK_THRESHOLD,
+        'start_date':      start_date.strftime('%Y-%m-%d'),
+        'end_date':        end_date.strftime('%Y-%m-%d'),
+        'groups':          groups,
+        'selected_group':  group_id_str,
+        'student_q':       student_q,
+    }
+    return render(request, 'core/attendance_analytics.html', context)
+
+
+# ==============================================================================
+# ANALYTICS & REPORTING cockpit & dashboard views
+# ==============================================================================
+
+from datetime import date
+from dateutil.relativedelta import relativedelta
+from django.contrib.admin.views.decorators import staff_member_required
+from core.analytics import (
+    RevenueAnalytics, AttendanceAnalytics, TeacherAnalytics,
+    StudentAnalytics, OperationalAnalytics, director_dashboard,
+    ReportExporter,
+)
+
+@staff_member_required
+def analytics_dashboard(request):
+    """Main analytics hub dashboard."""
+    data = director_dashboard()
+    return render(request, 'core/analytics_dashboard.html', data)
+
+
+@staff_member_required
+def analytics_revenue(request):
+    """Monthly revenue details, forecast, expected vs paid, and collection rate."""
+    months = int(request.GET.get('months', 12))
+    context = {
+        'monthly_series': RevenueAnalytics.monthly_series(months),
+        'ytd': RevenueAnalytics.ytd_summary(),
+        'by_group': RevenueAnalytics.revenue_by_course_group(),
+        'methods': RevenueAnalytics.payment_method_breakdown(),
+        'current_month': RevenueAnalytics.current_month_summary(),
+        'months': months,
+    }
+    return render(request, 'core/analytics_revenue.html', context)
+
+
+@staff_member_required
+def analytics_attendance(request):
+    """Weekly trends, daily absence heatmaps, student at-risk risk scoring and WhatsApp follow-up."""
+    today = date.today()
+    start_str = request.GET.get('start_date', today.replace(day=1).isoformat())
+    end_str = request.GET.get('end_date', today.isoformat())
+    from datetime import datetime
+    try:
+        start = datetime.strptime(start_str, '%Y-%m-%d').date()
+    except ValueError:
+        start = today.replace(day=1)
+    try:
+        end = datetime.strptime(end_str, '%Y-%m-%d').date()
+    except ValueError:
+        end = today
+    context = {
+        'students': AttendanceAnalytics.student_absence_summary(start, end),
+        'weekly': AttendanceAnalytics.weekly_trend(),
+        'groups': AttendanceAnalytics.group_attendance_matrix(start.replace(day=1)),
+        'heatmap': AttendanceAnalytics.daily_absence_heatmap(start.replace(day=1)),
+        'start_date': start_str,
+        'end_date': end_str,
+    }
+    return render(request, 'core/analytics_attendance.html', context)
+
+
+@staff_member_required
+def analytics_operational(request):
+    """Scheduled vs completed session rates, cancellation details, past planned sessions, scheduling conflicts and system health score."""
+    context = {
+        'completion': OperationalAnalytics.session_completion_rate(months=6),
+        'cancellations': OperationalAnalytics.cancellation_reasons_by_group(),
+        'uncompleted': OperationalAnalytics.uncompleted_sessions(),
+        'health': OperationalAnalytics.scheduling_health(),
+    }
+    return render(request, 'core/analytics_operational.html', context)
+
+
+@staff_member_required
+def analytics_students(request):
+    """Enrollment trends, LTV, student retention and active warning triggers/signals."""
+    context = {
+        'enrollment_trend': StudentAnalytics.enrollment_trend(),
+        'churn': StudentAnalytics.churn_signals(),
+        'ltv': StudentAnalytics.lifetime_value(),
+        'multi_group': StudentAnalytics.multi_group_students(),
+    }
+    return render(request, 'core/analytics_students.html', context)
+
+
+# ── PDF and CSV export views ──────────────────────────────────────────────────
+
+@staff_member_required
+def export_revenue_pdf(request):
+    months = int(request.GET.get('months', 12))
+    buf = ReportExporter.revenue_report_pdf(months=months)
+    resp = HttpResponse(buf.read(), content_type='application/pdf')
+    resp['Content-Disposition'] = f'attachment; filename="revenus_{date.today()}.pdf"'
+    return resp
+
+
+@staff_member_required
+def export_attendance_pdf(request):
+    today = date.today()
+    start = (today - relativedelta(months=1)).replace(day=1)
+    end = today
+    buf = ReportExporter.attendance_report_pdf(start, end)
+    resp = HttpResponse(buf.read(), content_type='application/pdf')
+    resp['Content-Disposition'] = f'attachment; filename="absences_{date.today()}.pdf"'
+    return resp
+
+
+@staff_member_required
+def export_payroll_pdf(request):
+    today = date.today()
+    start = today.replace(day=1)
+    end = today
+    buf = ReportExporter.teacher_payroll_pdf(start, end)
+    resp = HttpResponse(buf.read(), content_type='application/pdf')
+    resp['Content-Disposition'] = f'attachment; filename="paie_{date.today()}.pdf"'
+    return resp
+
+
+@staff_member_required
+def export_churn_pdf(request):
+    buf = ReportExporter.churn_report_pdf()
+    resp = HttpResponse(buf.read(), content_type='application/pdf')
+    resp['Content-Disposition'] = f'attachment; filename="retention_{date.today()}.pdf"'
+    return resp
+
+
+@staff_member_required
+def export_csv_view(request):
+    report_type = request.GET.get('type', 'revenue')
+    today = date.today()
+    if report_type == 'revenue':
+        data = RevenueAnalytics.monthly_series(12)
+        fname = f'revenus_{today}.csv'
+    elif report_type == 'attendance':
+        start = (today - relativedelta(months=1)).replace(day=1)
+        raw = AttendanceAnalytics.student_absence_summary(start, today)
+        data = [{k: v for k, v in r.items() if k not in ('groups', 'wa_link')} for r in raw]
+        fname = f'absences_{today}.csv'
+    elif report_type == 'payroll':
+        data = TeacherAnalytics.payroll_summary(today.replace(day=1), today)
+        fname = f'paie_{today}.csv'
+    else:
+        data = []
+        fname = 'export.csv'
+
+    buf = ReportExporter.export_csv(data)
+    resp = HttpResponse(buf.read(), content_type='text/csv; charset=utf-8')
+    resp['Content-Disposition'] = f'attachment; filename="{fname}"'
+    return resp
+

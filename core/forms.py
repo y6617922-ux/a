@@ -1,6 +1,6 @@
 from django import forms
 from django.forms import inlineformset_factory
-from .models import Session, CourseGroup, Student, Enrollment, Room, CourseGroupSchedule, Level
+from .models import Session, CourseGroup, Student, Enrollment, Room, CourseGroupSchedule, Level, TeacherLeave, TeacherAvailability
 
 
 class StudentForm(forms.ModelForm):
@@ -149,6 +149,11 @@ class SessionForm(forms.ModelForm):
             'notes': forms.Textarea(attrs={'class': 'form-control', 'rows': 2, 'placeholder': 'Notes...'}),
         }
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Non-blocking warnings surfaced to the UI (do not prevent save)
+        self.warnings = []
+
     def clean(self):
         cleaned_data = super().clean()
         group = cleaned_data.get('group')
@@ -161,7 +166,7 @@ class SessionForm(forms.ModelForm):
             raise forms.ValidationError("L'heure de fin doit être postérieure à l'heure de début.")
 
         if date and start_time and end_time and room:
-            # check room conflicts
+            # --- Room conflict check ---
             conflicts = Session.objects.filter(date=date, room=room).exclude(status='CANCELLED')
             if self.instance and self.instance.pk:
                 conflicts = conflicts.exclude(pk=self.instance.pk)
@@ -169,20 +174,81 @@ class SessionForm(forms.ModelForm):
             for s in conflicts:
                 if (start_time < s.end_time and end_time > s.start_time):
                     raise forms.ValidationError(
-                        f"Conflit de salle : La salle '{room.name}' est déjà réservée par le groupe '{s.group.name}' "
+                        f"Conflit de salle : La salle '{room.name}' est déjà réservée par le groupe '{s.group.name}' "
                         f"de {s.start_time.strftime('%H:%M')} à {s.end_time.strftime('%H:%M')}."
                     )
-            
-            # check teacher conflicts
-            if group and group.teacher:
-                teacher_conflicts = Session.objects.filter(date=date, group__teacher=group.teacher).exclude(status='CANCELLED')
+
+        if group and group.teacher:
+            teacher = group.teacher
+
+            # --- Teacher conflict check (double-booking) ---
+            if date and start_time and end_time:
+                teacher_conflicts = Session.objects.filter(
+                    date=date, group__teacher=teacher
+                ).exclude(status='CANCELLED')
                 if self.instance and self.instance.pk:
                     teacher_conflicts = teacher_conflicts.exclude(pk=self.instance.pk)
                 for s in teacher_conflicts:
                     if (start_time < s.end_time and end_time > s.start_time):
                         raise forms.ValidationError(
-                            f"Conflit de professeur : Le professeur '{group.teacher.name}' est déjà affecté au groupe '{s.group.name}' "
+                            f"Conflit de professeur : Le professeur '{teacher.name}' est déjà affecté au groupe '{s.group.name}' "
                             f"de {s.start_time.strftime('%H:%M')} à {s.end_time.strftime('%H:%M')}."
                         )
+
+            # ----------------------------------------------------------------
+            # HARD BLOCK — Teacher is on approved leave on the session date
+            # ----------------------------------------------------------------
+            if date:
+                active_leave = TeacherLeave.objects.filter(
+                    teacher=teacher,
+                    start_date__lte=date,
+                    end_date__gte=date,
+                ).first()
+                if active_leave:
+                    raise forms.ValidationError(
+                        f"⛔ Le professeur « {teacher.name} » est en congé "
+                        f"({active_leave.get_leave_type_display()}) "
+                        f"du {active_leave.start_date.strftime('%d/%m/%Y')} "
+                        f"au {active_leave.end_date.strftime('%d/%m/%Y')}. "
+                        f"Veuillez choisir une autre date ou un professeur remplaçant."
+                    )
+
+            # ----------------------------------------------------------------
+            # SOFT WARNING — Session time falls outside availability windows
+            # ----------------------------------------------------------------
+            if date and start_time and end_time:
+                DAY_MAP = {0: 'MON', 1: 'TUE', 2: 'WED', 3: 'THU', 4: 'FRI', 5: 'SAT', 6: 'SUN'}
+                day_code = DAY_MAP[date.weekday()]
+
+                availabilities = TeacherAvailability.objects.filter(
+                    teacher=teacher, day=day_code
+                )
+                if availabilities.exists():
+                    # Check hard unavailable slots (is_available=False)
+                    for ua in availabilities.filter(is_available=False):
+                        if start_time < ua.end_time and end_time > ua.start_time:
+                            self.warnings.append(
+                                f"⚠️ {teacher.name} est marqué indisponible le "
+                                f"{ua.get_day_display()} de {ua.start_time.strftime('%H:%M')} "
+                                f"à {ua.end_time.strftime('%H:%M')}."
+                            )
+
+                    # Check available slots — warn if session doesn’t fit any
+                    available_slots = list(availabilities.filter(is_available=True))
+                    if available_slots:
+                        fits = any(
+                            start_time >= av.start_time and end_time <= av.end_time
+                            for av in available_slots
+                        )
+                        if not fits:
+                            slots_display = ", ".join(
+                                f"{av.start_time.strftime('%H:%M')}–{av.end_time.strftime('%H:%M')}"
+                                for av in available_slots
+                            )
+                            self.warnings.append(
+                                f"⚠️ Le créneau {start_time.strftime('%H:%M')}–{end_time.strftime('%H:%M')} "
+                                f"dépasse les plages de disponibilité autorisées de {teacher.name} "
+                                f"({slots_display})."
+                            )
 
         return cleaned_data

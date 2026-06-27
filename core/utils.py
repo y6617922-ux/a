@@ -570,6 +570,7 @@ def detect_all_conflicts() -> Dict[str, List]:
     Scans the database and returns all schedule, session, and capacity conflicts.
     """
     from .models import CourseGroupSchedule, Session, CourseGroup, Room
+    from datetime import timedelta
     
     schedule_conflicts = []
     session_conflicts = []
@@ -611,10 +612,45 @@ def detect_all_conflicts() -> Dict[str, List]:
                                 'description': f"Le professeur '{sch1.course_group.teacher.name}' est affecté à deux cours le {sch1.get_day_display()} de {sch1.start_time.strftime('%H:%M')} à {sch1.end_time.strftime('%H:%M')}."
                             })
 
+    # 1b. Weekly Availability Conflicts
+    from .models import TeacherAvailability, TeacherLeave
+    for sch in schedules:
+        teacher = sch.course_group.teacher
+        if teacher:
+            avails = TeacherAvailability.objects.filter(teacher=teacher, day=sch.day)
+            if avails.exists():
+                # check unavailables
+                unavail = avails.filter(is_available=False)
+                for ua in unavail:
+                    if sch.start_time < ua.end_time and sch.end_time > sch.start_time:
+                        schedule_conflicts.append({
+                            'type': 'TEACHER_UNAVAILABLE',
+                            'entity': teacher,
+                            'sch1': sch,
+                            'description': f"Le professeur '{teacher.name}' est indisponible le {sch.get_day_display()} de {ua.start_time.strftime('%H:%M')} à {ua.end_time.strftime('%H:%M')}."
+                        })
+                # check availables
+                avail = avails.filter(is_available=True)
+                if avail.exists():
+                    fits = False
+                    for av in avail:
+                        if sch.start_time >= av.start_time and sch.end_time <= av.end_time:
+                            fits = True
+                            break
+                    if not fits:
+                        schedule_conflicts.append({
+                            'type': 'TEACHER_OUT_OF_BOUNDS',
+                            'entity': teacher,
+                            'sch1': sch,
+                            'description': f"L'horaire du groupe '{sch.course_group.name}' est planifié en dehors des heures de disponibilité du professeur '{teacher.name}'."
+                        })
+
     # 2. Session Conflicts (Room & Teacher)
     today = timezone.now().date()
+    # Restrict scan to a rolling 14-day window to avoid O(n²) over all future sessions
+    window_end = today + timedelta(days=14)
     # Load sessions and annotate conflicts/capacity in-memory using helper
-    sessions_qs = Session.objects.filter(date__gte=today).exclude(status='CANCELLED').select_related('group', 'group__teacher', 'room').prefetch_related('group__students')
+    sessions_qs = Session.objects.filter(date__gte=today, date__lte=window_end).exclude(status='CANCELLED').select_related('group', 'group__teacher', 'room').prefetch_related('group__students')
     annotated_sessions = _annotate_conflicts(sessions_qs)
     processed_sess_pairs = set()
 
@@ -649,6 +685,48 @@ def detect_all_conflicts() -> Dict[str, List]:
                                 'session2': s2,
                                 'description': f"Le professeur '{s1.group.teacher.name}' est affecté à deux cours le {s1.date.strftime('%d/%m/%Y')} de {s1.start_time.strftime('%H:%M')} à {s1.end_time.strftime('%H:%M')}.",
                             })
+
+    # 2b. Session Availability / Leave Conflicts
+    for sess in annotated_sessions:
+        teacher = sess.substitute_teacher or sess.group.teacher
+        if teacher:
+            # 1. Leave Check
+            leaves = TeacherLeave.objects.filter(teacher=teacher, start_date__lte=sess.date, end_date__gte=sess.date)
+            for l in leaves:
+                session_conflicts.append({
+                    'type': 'TEACHER_LEAVE',
+                    'entity': teacher,
+                    'session1': sess,
+                    'description': f"Le professeur '{teacher.name}' est en congé le {sess.date.strftime('%d/%m/%Y')} (Motif: {l.get_leave_type_display()})."
+                })
+            # 2. Availability Check
+            DAY_MAP_REV = {0: 'MON', 1: 'TUE', 2: 'WED', 3: 'THU', 4: 'FRI', 5: 'SAT', 6: 'SUN'}
+            day_str = DAY_MAP_REV[sess.date.weekday()]
+            avails = TeacherAvailability.objects.filter(teacher=teacher, day=day_str)
+            if avails.exists():
+                unavail = avails.filter(is_available=False)
+                for ua in unavail:
+                    if sess.start_time < ua.end_time and sess.end_time > sess.start_time:
+                        session_conflicts.append({
+                            'type': 'TEACHER_UNAVAILABLE',
+                            'entity': teacher,
+                            'session1': sess,
+                            'description': f"Le professeur '{teacher.name}' est indisponible le {sess.date.strftime('%d/%m/%Y')} de {ua.start_time.strftime('%H:%M')} à {ua.end_time.strftime('%H:%M')}."
+                        })
+                avail = avails.filter(is_available=True)
+                if avail.exists():
+                    fits = False
+                    for av in avail:
+                        if sess.start_time >= av.start_time and sess.end_time <= av.end_time:
+                            fits = True
+                            break
+                    if not fits:
+                        session_conflicts.append({
+                            'type': 'TEACHER_OUT_OF_BOUNDS',
+                            'entity': teacher,
+                            'session1': sess,
+                            'description': f"La séance du {sess.date.strftime('%d/%m/%Y')} est planifiée en dehors des heures de disponibilité du professeur '{teacher.name}'."
+                        })
 
     # 3. Capacity Warnings (enrolled count > room capacity)
     for sch in schedules:
@@ -723,7 +801,7 @@ def generate_sessions_from_coursegroups(start_date: date, end_date: date, force:
 
     Returns a summary dict: {'created', 'updated', 'deleted', 'skipped', 'errors'}
     """
-    from .models import CourseGroup, Session, CourseGroupSchedule
+    from .models import CourseGroup, Session, CourseGroupSchedule, Holiday
     from datetime import timedelta
     from django.core.exceptions import ValidationError
 
@@ -733,6 +811,26 @@ def generate_sessions_from_coursegroups(start_date: date, end_date: date, force:
     }
 
     summary = {'created': 0, 'updated': 0, 'deleted': 0, 'skipped': 0, 'errors': []}
+
+    # ------------------------------------------------------------------
+    # Pre-load holiday data into memory (one query, zero inner-loop hits)
+    # ------------------------------------------------------------------
+    holidays_qs = Holiday.objects.filter(
+        date__range=[start_date, end_date]
+    ).prefetch_related('affected_groups')
+
+    # Dates that block ALL groups
+    global_holiday_dates: set = set()
+    # Dates that block specific groups: {date: {group_id, ...}}
+    group_holiday_dates: dict = {}
+
+    for h in holidays_qs:
+        if h.affects_all:
+            global_holiday_dates.add(h.date)
+        else:
+            group_ids = set(h.affected_groups.values_list('id', flat=True))
+            if group_ids:
+                group_holiday_dates.setdefault(h.date, set()).update(group_ids)
 
     # Clean up sessions for inactive groups
     if course:
@@ -804,6 +902,16 @@ def generate_sessions_from_coursegroups(start_date: date, end_date: date, force:
             current = start_date + timedelta(days=days_ahead)
 
             while current <= end_date:
+                # ----------------------------------------------------------
+                # Holiday suppression: skip if this date is blocked
+                # ----------------------------------------------------------
+                if current in global_holiday_dates:
+                    current += timedelta(days=7)
+                    continue
+                if active_course.id in group_holiday_dates.get(current, set()):
+                    current += timedelta(days=7)
+                    continue
+
                 # determine effective values
                 eff_room = sch.room
                 eff_start = sch.start_time

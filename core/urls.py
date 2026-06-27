@@ -42,7 +42,10 @@ urlpatterns = [
     
     # Sessions
     path('schedule/', views.sessions_schedule, name='sessions_schedule'),
-     path('schedule/print/admin/', views.print_admin_schedule, name='print_admin_schedule'),
+    path('schedule/monthly/', views.sessions_monthly, name='sessions_monthly'),
+    path('schedule/makeup/create/', views.create_makeup_session, name='create_makeup_session'),
+    path('attendance/report/', views.attendance_report, name='attendance_report'),
+    path('schedule/print/admin/', views.print_admin_schedule, name='print_admin_schedule'),
      path('schedule/print/teacher/<int:teacher_id>/', views.print_teacher_schedule, name='print_teacher_schedule'),
      path('schedule/print/student/<int:student_id>/', views.print_student_schedule, name='print_student_schedule'),
     path('schedule/conflicts/', views.schedule_conflicts, name='schedule_conflicts'),
@@ -119,6 +122,23 @@ urlpatterns = [
 
     # Admin Statistics page
     path('admin-statistics/', views.admin_statistics, name='admin_statistics'),
+
+    # Attendance Analytics / At-Risk Dashboard
+    path('analytics/attendance/', views.attendance_analytics, name='attendance_analytics'),
+
+    # New Analytics & Reporting Dashboard views
+    path('analytics/dashboard/', views.analytics_dashboard, name='analytics_dashboard'),
+    path('analytics/revenue/', views.analytics_revenue, name='analytics_revenue'),
+    path('analytics/attendance-report/', views.analytics_attendance, name='analytics_attendance'),
+    path('analytics/operational/', views.analytics_operational, name='analytics_operational'),
+    path('analytics/students/', views.analytics_students, name='analytics_students'),
+
+    # PDF/CSV Dynamic Export URLs
+    path('analytics/export/revenue/pdf/', views.export_revenue_pdf, name='export_revenue_pdf'),
+    path('analytics/export/attendance/pdf/', views.export_attendance_pdf, name='export_attendance_pdf'),
+    path('analytics/export/payroll/pdf/', views.export_payroll_pdf, name='export_payroll_pdf'),
+    path('analytics/export/churn/pdf/', views.export_churn_pdf, name='export_churn_pdf'),
+    path('analytics/export/csv/', views.export_csv_view, name='export_csv_view'),
 
 ]
 

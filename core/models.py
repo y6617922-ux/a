@@ -96,6 +96,79 @@ class Teacher(models.Model):
         return f"{self.name} ({self.hourly_rate} DH/h)"
 
 
+class TeacherLeave(models.Model):
+    """Congés des enseignants"""
+    LEAVE_CHOICES = [
+        ('SICK', 'Maladie'),
+        ('VACATION', 'Vacances'),
+        ('OTHER', 'Autre'),
+    ]
+    teacher = models.ForeignKey(Teacher, on_delete=models.CASCADE, related_name='leaves', verbose_name="Enseignant")
+    start_date = models.DateField(verbose_name="Date de début")
+    end_date = models.DateField(verbose_name="Date de fin")
+    leave_type = models.CharField(max_length=10, choices=LEAVE_CHOICES, default='OTHER', verbose_name="Type de congé")
+    notes = models.TextField(blank=True, verbose_name="Notes")
+
+    class Meta:
+        verbose_name = "Congé enseignant"
+        verbose_name_plural = "Congés enseignants"
+        ordering = ['-start_date']
+
+    def clean(self):
+        super().clean()
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            raise ValidationError("La date de fin doit être postérieure ou égale à la date de début.")
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.teacher.name} – {self.get_leave_type_display()} du {self.start_date} au {self.end_date}"
+
+
+def check_teacher_availability(teacher, day, start_time, end_time, date_val=None):
+    # Check leaves (date-specific) if date is provided
+    if date_val:
+        leaves = TeacherLeave.objects.filter(
+            teacher=teacher,
+            start_date__lte=date_val,
+            end_date__gte=date_val
+        )
+        if leaves.exists():
+            l = leaves.first()
+            raise ValidationError(
+                f"Le professeur '{teacher.name}' est en congé ({l.get_leave_type_display()}) "
+                f"du {l.start_date.strftime('%d/%m/%Y')} au {l.end_date.strftime('%d/%m/%Y')}."
+            )
+
+    # Check weekly availability (day-specific)
+    availabilities = TeacherAvailability.objects.filter(teacher=teacher, day=day)
+    if availabilities.exists():
+        # 1. Any unavailable (is_available=False) slot overlaps?
+        unavailables = availabilities.filter(is_available=False)
+        for ua in unavailables:
+            if start_time < ua.end_time and end_time > ua.start_time:
+                raise ValidationError(
+                    f"Le professeur '{teacher.name}' est indisponible le {ua.get_day_display()} "
+                    f"de {ua.start_time.strftime('%H:%M')} à {ua.end_time.strftime('%H:%M')}."
+                )
+
+        # 2. If there are available (is_available=True) slots, must fit entirely within at least one
+        availables = availabilities.filter(is_available=True)
+        if availables.exists():
+            fits = False
+            for av in availables:
+                if start_time >= av.start_time and end_time <= av.end_time:
+                    fits = True
+                    break
+            if not fits:
+                raise ValidationError(
+                    f"Le créneau {start_time.strftime('%H:%M')}-{end_time.strftime('%H:%M')} le {day} "
+                    f"est en dehors des créneaux de disponibilité autorisés pour le professeur '{teacher.name}'."
+                )
+
+
 class Level(models.Model):
     """Niveau académique"""
     CATEGORY_CHOICES = [
@@ -253,6 +326,10 @@ class CourseGroupSchedule(models.Model):
                     f"de {s.start_time.strftime('%H:%M')} à {s.end_time.strftime('%H:%M')} le {s.get_day_display()}."
                 )
 
+        # Check teacher availability/leave
+        if self.course_group and self.course_group.teacher:
+            check_teacher_availability(self.course_group.teacher, self.day, self.start_time, self.end_time)
+
     def save(self, *args, **kwargs):
         self.full_clean()
         super().save(*args, **kwargs)
@@ -342,6 +419,48 @@ class Enrollment(models.Model):
         verbose_name_plural = "Inscriptions"
         unique_together = [['student', 'course_group']]
     
+    def clean(self):
+        super().clean()
+        # Student schedule conflict detection: prevent enrolling in two groups
+        # whose weekly slots overlap on the same day and time window.
+        if not self.student_id or not self.course_group_id:
+            return
+
+        new_schedules = CourseGroupSchedule.objects.filter(
+            course_group=self.course_group
+        ).select_related('course_group')
+
+        # Active enrollments for this student, excluding the current group
+        existing_enrollments = (
+            Enrollment.objects
+            .filter(student_id=self.student_id, is_active=True)
+            .exclude(course_group=self.course_group)
+            .select_related('course_group')
+        )
+        existing_group_ids = existing_enrollments.values_list('course_group_id', flat=True)
+        existing_schedules = CourseGroupSchedule.objects.filter(
+            course_group_id__in=existing_group_ids
+        ).select_related('course_group')
+
+        for new_sch in new_schedules:
+            for existing_sch in existing_schedules:
+                if new_sch.day == existing_sch.day:
+                    if (
+                        new_sch.start_time < existing_sch.end_time
+                        and new_sch.end_time > existing_sch.start_time
+                    ):
+                        raise ValidationError(
+                            f"Conflit d'horaire détecté : le groupe '{self.course_group.name}' "
+                            f"({new_sch.get_day_display()} "
+                            f"{new_sch.start_time.strftime('%H:%M')}-{new_sch.end_time.strftime('%H:%M')}) "
+                            f"chevauche le groupe '{existing_sch.course_group.name}' déjà inscrit "
+                            f"({existing_sch.start_time.strftime('%H:%M')}-{existing_sch.end_time.strftime('%H:%M')})."
+                        )
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
     def get_initial_payment(self):
         """Returns the initial payment for this enrollment's month, if paid"""
         month_start = self.enrolled_date.replace(day=1)
@@ -480,6 +599,14 @@ class Attendance(models.Model):
     """Présence aux cours"""
     student = models.ForeignKey(Student, on_delete=models.CASCADE, verbose_name="Élève")
     course_group = models.ForeignKey(CourseGroup, on_delete=models.CASCADE, verbose_name="Groupe")
+    session = models.ForeignKey(
+        'Session',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='attendances',
+        verbose_name="Séance"
+    )
     date = models.DateField(verbose_name="Date")
     is_present = models.BooleanField(default=True, verbose_name="Présent")
     notes = models.TextField(blank=True, verbose_name="Notes")
@@ -489,6 +616,10 @@ class Attendance(models.Model):
         verbose_name_plural = "Présences"
         unique_together = [['student', 'course_group', 'date']]
         ordering = ['-date']
+        indexes = [
+            models.Index(fields=['date']),
+            models.Index(fields=['course_group', 'date']),
+        ]
     
     def __str__(self):
         status = "✓" if self.is_present else "✗"
@@ -534,6 +665,9 @@ class Session(models.Model):
         ordering = ['-date', 'start_time']
         indexes = [
             models.Index(fields=['date']),
+            models.Index(fields=['status']),
+            models.Index(fields=['date', 'status']),
+            models.Index(fields=['group', 'date']),
         ]
 
     def __str__(self):
@@ -576,6 +710,11 @@ class Session(models.Model):
                         f"Le professeur '{effective_teacher.name}' est déjà affecté au groupe '{s.group.name}' "
                         f"de {s.start_time.strftime('%H:%M')} à {s.end_time.strftime('%H:%M')}."
                     )
+
+            # Check availability/leave for the session date
+            DAY_MAP_REV = {0: 'MON', 1: 'TUE', 2: 'WED', 3: 'THU', 4: 'FRI', 5: 'SAT', 6: 'SUN'}
+            day_str = DAY_MAP_REV[self.date.weekday()]
+            check_teacher_availability(effective_teacher, day_str, self.start_time, self.end_time, date_val=self.date)
 
         # 3. Check group conflicts (excluding CANCELLED sessions)
         if self.group:
@@ -650,6 +789,65 @@ class Session(models.Model):
         """
         return self.get_exception_type() is not None
 
+
+
+class Holiday(models.Model):
+    """Jour férié ou congé scolaire supprimant des séances"""
+    name = models.CharField(
+        max_length=200,
+        verbose_name="Nom du congé / jour férié"
+    )
+    date = models.DateField(unique=True, verbose_name="Date")
+    affects_all = models.BooleanField(
+        default=True,
+        verbose_name="Tous les groupes",
+        help_text="Si coché, aucun groupe n'a de séance ce jour-là."
+    )
+    affected_groups = models.ManyToManyField(
+        'CourseGroup',
+        blank=True,
+        related_name='holidays',
+        verbose_name="Groupes concernés",
+        help_text="Laissez vide si tous les groupes sont concernés (option ci-dessus cochée)."
+    )
+    notes = models.TextField(blank=True, verbose_name="Notes")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = "Jour férié / Congé"
+        verbose_name_plural = "Jours fériés / Congés"
+        ordering = ['date']
+
+    def __str__(self):
+        scope = "Tous" if self.affects_all else "Groupes sélectionnés"
+        return f"{self.name} – {self.date.strftime('%d/%m/%Y')} ({scope})"
+
+
+class TeacherAvailability(models.Model):
+    """Disponibilités hebdomadaires des enseignants"""
+    teacher = models.ForeignKey(Teacher, on_delete=models.CASCADE, related_name='availabilities', verbose_name="Enseignant")
+    day = models.CharField(max_length=3, choices=CourseGroup.DAYS_CHOICES, verbose_name="Jour")
+    start_time = models.TimeField(verbose_name="Heure de début")
+    end_time = models.TimeField(verbose_name="Heure de fin")
+    is_available = models.BooleanField(default=True, verbose_name="Disponible")
+
+    class Meta:
+        verbose_name = "Disponibilité enseignant"
+        verbose_name_plural = "Disponibilités enseignants"
+        ordering = ['day', 'start_time']
+
+    def clean(self):
+        super().clean()
+        if self.start_time and self.end_time and self.end_time <= self.start_time:
+            raise ValidationError("L'heure de fin doit être postérieure à l'heure de début.")
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        status = "Disponible" if self.is_available else "Indisponible"
+        return f"{self.teacher.name} – {self.get_day_display()} {self.start_time.strftime('%H:%M')}-{self.end_time.strftime('%H:%M')} ({status})"
 
 
 # ==================== SIGNALS ====================
@@ -781,3 +979,36 @@ class WhatsAppSendLog(models.Model):
     def __str__(self):
         student_name = self.student.name if self.student else self.phone
         return f"[{self.get_status_display()}] {self.get_message_type_display()} → {student_name} ({self.sent_at:%d/%m/%Y %H:%M})"
+
+
+class MakeupSession(models.Model):
+    """Suivi des séances de rattrapage"""
+    original_session = models.ForeignKey(
+        'Session',
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='makeup_origins',
+        verbose_name="Séance d'origine"
+    )
+    makeup_session = models.ForeignKey(
+        'Session',
+        on_delete=models.CASCADE,
+        related_name='makeups',
+        verbose_name="Séance de rattrapage"
+    )
+    students = models.ManyToManyField(
+        Student,
+        blank=True,
+        related_name='makeup_sessions',
+        verbose_name="Élèves concernés"
+    )
+    notes = models.TextField(blank=True, verbose_name="Notes")
+
+    class Meta:
+        verbose_name = "Séance de rattrapage"
+        verbose_name_plural = "Séances de rattrapage"
+
+    def __str__(self):
+        orig = f"du {self.original_session.date}" if self.original_session else "inconnue"
+        return f"Rattrapage {orig} planifié le {self.makeup_session.date}"

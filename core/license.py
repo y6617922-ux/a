@@ -9,7 +9,7 @@ from .hardware import get_fingerprint_hash
 
 
 LICENSED_FINGERPRINT: Final[str] = (
-    "1416617f4829ffa5f633f4ef56d7322c86e217c477869163b8068a1e1663c841"
+    "2be900c3ec1f773fc6963c95946bbe62f1bba0d778d29ee2a9e09ed57301ea6a"
 )
 
 START_DATE: Final[str] = "2026-05-23"
